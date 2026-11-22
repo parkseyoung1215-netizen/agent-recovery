@@ -204,9 +204,32 @@ def check_contract(contract, body_text):
 
 
 # ---------------- 시험용 가짜 목적지 ----------------
+def _nths(v):
+    """'33' 또는 '5,20' 또는 정수 → 순번 집합"""
+    if not v:
+        return set()
+    if isinstance(v, int):
+        return {v}
+    return {int(x) for x in str(v).split(",") if x.strip() and int(x) > 0}
+
+
+# 실패 종류 (ccch713이 실제 운영 시스템으로 비교하려는 세 가지 + 기존 503)
+#   503        기록 전에 거절          → fault-before-commit
+#   silent     기록 안 하고 응답도 없음 → fault-before-commit (상대가 그냥 조용함)
+#   late       기록한 뒤 응답이 늦음    → commit-before-fault (상대는 썼는데 우리는 타임아웃)
+#   truncated  기록한 뒤 응답 본문이 잘림 → commit-before-fault
+FAULT_ORDER = {"503": "fault-before-commit", "silent": "fault-before-commit", "contract": "fault-before-commit",
+               "late": "commit-before-fault", "truncated": "commit-before-fault",
+               "dedup": "no-new-commit", "none": "commit"}
+
+
 class Sink:
-    def __init__(self, fail_nth=33, late_nth=0, late_seconds=10, contract=None, id_field=None, expect=0):
-        self.cfg = {"fail_nth": fail_nth, "late_nth": late_nth, "late_seconds": late_seconds}
+    def __init__(self, fail_nth=33, late_nth=0, late_seconds=10, contract=None, id_field=None, expect=0,
+                 silent_nth=0, truncate_nth=0):
+        self.cfg = {"fail_nth": fail_nth, "late_nth": late_nth, "late_seconds": late_seconds,
+                    "silent_nth": silent_nth, "truncate_nth": truncate_nth}
+        self._faults = {"503": _nths(fail_nth), "late": _nths(late_nth),
+                        "silent": _nths(silent_nth), "truncated": _nths(truncate_nth)}
         self.id_field = id_field          # 항목을 본문 전체 대신 이 필드로 구분 (본문에 시각 등이 섞여 있을 때)
         self.expect = expect              # 보내져야 할 항목 수. 아예 시도도 안 된 항목을 누락으로 잡기 위해
         self.contract = contract or {}
@@ -245,14 +268,44 @@ class Sink:
             self.late = 0
             self.violations = []          # 계약 위반 (진짜 API라면 거절했을 수 있는 요청)
             self.log = []
+            self.silent = 0
+            self.truncated = 0
+            self.events = {}              # 순번 → 요청 하나의 타임라인 (기계가 읽는 결과용)
+            self.t0 = time.monotonic()
+
+    def _ms(self):
+        return round((time.monotonic() - self.t0) * 1000)
+
+    def _event(self, n, fault, committed, **extra):
+        ev = self.events[n]
+        ev.update(fault=fault, order=FAULT_ORDER[fault], committed=committed, **extra)
+        if committed:
+            ev["timeline"].append(["committed", self._ms()])
+        if fault in ("503", "silent", "contract"):
+            ev["timeline"].append(["fault_injected", self._ms()])
+        if fault in ("late", "truncated"):
+            ev["timeline"].append(["fault_scheduled", self._ms()])
+
+    def mark_reply(self, n, status, note=""):
+        """응답을 실제로 보낸(또는 보내려다 끊긴) 시각을 남긴다"""
+        with self.lock:
+            ev = self.events.get(n)
+            if ev is not None:
+                ev["timeline"].append(["reply_sent" if status else "connection_closed", self._ms()])
+                ev["reply_status"] = status
+                if note:
+                    ev["reply_note"] = note
 
     def handle(self, method, path, headers, body):
+        """(상태 코드, 응답 지연 초, 응답 방식, 순번)을 돌려준다. 응답 방식: normal / truncated / silent"""
         key_header = headers.get("Idempotency-Key")
         content = "body:" + hashlib.sha1(f"{method} {path} {self._item_of(body)}".encode()).hexdigest()[:16]
         ident = f"key:{key_header}" if key_header else content
         with self.lock:
             self.n += 1
             n = self.n
+            self.events[n] = {"n": n, "item": content, "key": key_header, "method": method,
+                              "path": path, "timeline": [["received", self._ms()]]}
             self.seen.setdefault(ident, {"path": path, "body": body[:200], "keyed": bool(key_header),
                                          "content": content})
             if key_header:
@@ -262,22 +315,87 @@ class Sink:
             if why:
                 self.violations.append({"body": body[:200], "why": why, "ident": ident})
                 self.log.append((n, ident, "계약 위반 → 400"))
-                return 400, 0
-            if self.cfg["fail_nth"] and n == self.cfg["fail_nth"]:
+                self._event(n, "contract", False, why=why)
+                return 400, 0, "normal", n
+            if n in self._faults["503"]:
                 self.injected_503 += 1
                 self.log.append((n, ident, "503 주입 (기록 안 됨)"))
-                return 503, 0
+                self._event(n, "503", False)
+                return 503, 0, "normal", n
+            if n in self._faults["silent"]:
+                self.silent += 1
+                self.log.append((n, ident, "응답 없음 주입 (기록 안 됨)"))
+                self._event(n, "silent", False)
+                return 504, self.cfg["late_seconds"], "silent", n
             if key_header and self.recorded.get(ident):
                 self.deduped += 1
                 self.log.append((n, ident, "같은 키 → 중복 방지됨"))
-                return 200, 0
+                self._event(n, "dedup", False)
+                return 200, 0, "normal", n
             self.recorded[ident] = self.recorded.get(ident, 0) + 1
             self.written[content] = self.written.get(content, 0) + 1
-            delay = self.cfg["late_seconds"] if self.cfg["late_nth"] and n == self.cfg["late_nth"] else 0
+            if n in self._faults["truncated"]:
+                self.truncated += 1
+                self.log.append((n, ident, "기록됨 (응답 본문은 중간에 잘림)"))
+                self._event(n, "truncated", True)
+                return 200, 0, "truncated", n
+            delay = self.cfg["late_seconds"] if n in self._faults["late"] else 0
             if delay:
                 self.late += 1
             self.log.append((n, ident, f"기록됨{' (응답은 ' + str(delay) + '초 뒤)' if delay else ''}"))
-            return 200, delay
+            self._event(n, "late" if delay else "none", True)
+            return 200, delay, "normal", n
+
+    def machine_report(self):
+        """ccch713 요청: 다른 테스트 도구와 기계로 비교할 수 있게, 항목(case)마다 판정과 순서를 JSON으로"""
+        r = self.report()
+        with self.lock:
+            events = [self.events[n] for n in sorted(self.events)]
+            rejected_items = {e["item"] for e in events if e.get("fault") == "contract"}
+            cases = {}
+            for e in events:
+                c = cases.setdefault(e["item"], {"item": e["item"], "body": None, "keys": [], "attempts": 0,
+                                                  "commits": 0, "dedup": 0, "faults": [], "order": []})
+                c["attempts"] += 1
+                c["commits"] += 1 if e.get("committed") else 0
+                c["dedup"] += 1 if e.get("fault") == "dedup" else 0
+                if e.get("key") and e["key"] not in c["keys"]:
+                    c["keys"].append(e["key"])
+                if e.get("fault") not in ("none", "dedup", None):
+                    c["faults"].append(e["fault"])
+                c["order"].append(e.get("order"))
+            bodies = {v["content"]: v["body"] for v in self.seen.values()}
+            for c in cases.values():
+                c["body"] = bodies.get(c["item"])
+                if c["item"] in rejected_items and c["commits"] == 0:
+                    c["verdict"] = "rejected_by_contract"
+                elif c["commits"] == 0:
+                    c["verdict"] = "missing"
+                elif c["commits"] > 1:
+                    c["verdict"] = "duplicate"
+                elif c["dedup"]:
+                    c["verdict"] = "ok_safe_retry"
+                else:
+                    c["verdict"] = "ok"
+                # 상대편은 썼는데 우리 쪽은 실패를 봤는가 (ccch713의 '타임아웃 후 원격 기록' 경우)
+                c["remote_wrote_before_fault"] = "commit-before-fault" in c["order"]
+            codes = []
+            for p in r["문제"]:
+                for ko, code in (("중복", "duplicate"), ("키 공유", "key_shared"), ("미시도", "never_attempted"),
+                                 ("계약 위반", "contract_violation"), ("누락", "missing")):
+                    if p.startswith(ko):
+                        codes.append(code)
+            return {
+                "schema": "agent-recovery/chaos-report/v1",
+                "verdict": "pass" if r["판정"] == "통과" else "fail",
+                "problems": codes,
+                "faults": {k: sorted(v) for k, v in self._faults.items()} | {"late_seconds": self.cfg["late_seconds"]},
+                "counts": {"requests": self.n, "items": len(cases), "duplicates": sum(1 for c in cases.values() if c["verdict"] == "duplicate"),
+                           "missing": sum(1 for c in cases.values() if c["verdict"] == "missing"),
+                           "never_attempted": max(self.expect - len(cases), 0) if self.expect else 0},
+                "cases": list(cases.values()),
+                "events": events,
+            }
 
     def report(self):
         with self.lock:
@@ -312,6 +430,8 @@ class Sink:
                 "기록된 항목": sum(1 for c in self.recorded.values() if c),
                 "주입한 503": self.injected_503,
                 "늦은 응답": self.late,
+                "응답 없음": self.silent,
+                "잘린 응답": self.truncated,
                 "중복 방지된 재시도": self.deduped,
                 "중복 예시": [example[c] for c in list(dups)[:3]],
                 "누락 예시": [self.seen[k]["body"] for k in missing[:3]],
@@ -339,6 +459,8 @@ def make_handler(sink):
                 pass
 
         def do_GET(self):
+            if self.path.startswith("/report.json"):
+                return self._send(200, sink.machine_report())
             if self.path.startswith("/report"):
                 return self._send(200, sink.report())
             if self.path.startswith("/reset"):
@@ -349,9 +471,29 @@ def make_handler(sink):
         def _write(self):
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
-            code, delay = sink.handle(self.command, self.path, self.headers, body)
+            code, delay, mode, n = sink.handle(self.command, self.path, self.headers, body)
             if delay:
                 time.sleep(delay)
+            if mode == "silent":                 # 끝까지 아무 응답도 보내지 않고 연결을 닫음
+                sink.mark_reply(n, None, "no response, connection closed")
+                self.close_connection = True
+                return
+            if mode == "truncated":              # 기록은 했지만 응답 JSON이 중간에 끊김
+                full = json.dumps(sink.response_for(self.command, self.path), ensure_ascii=False).encode()
+                cut = full[: max(1, len(full) // 2)]
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(full)))   # 길이는 전체로 알리고 절반만 보냄
+                    self.end_headers()
+                    self.wfile.write(cut)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                sink.mark_reply(n, 200, f"truncated: sent {len(cut)} of {len(full)} bytes")
+                self.close_connection = True
+                return
+            sink.mark_reply(n, code)
             if code == 200:
                 self._send(200, sink.response_for(self.command, self.path))
             elif code == 400:
@@ -370,8 +512,9 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def serve(fail_nth, late_nth, late_seconds, port=PORT, contract=None, id_field=None, expect=0):
-    sink = Sink(fail_nth, late_nth, late_seconds, contract, id_field, expect)
+def serve(fail_nth, late_nth, late_seconds, port=PORT, contract=None, id_field=None, expect=0,
+          silent_nth=0, truncate_nth=0):
+    sink = Sink(fail_nth, late_nth, late_seconds, contract, id_field, expect, silent_nth, truncate_nth)
     srv = Server(("127.0.0.1", port), make_handler(sink))
     return srv, sink
 
@@ -381,7 +524,8 @@ def print_report(r):
     for p in r["문제"]:
         print(f"  ✗ {p}")
     print(f"\n쓰기 요청 {r['쓰기 요청 수']}번 / 서로 다른 항목 {r['서로 다른 항목']}개 / 기록된 항목 {r['기록된 항목']}개")
-    print(f"주입한 503 {r['주입한 503']}번, 늦은 응답 {r['늦은 응답']}번, 중복 방지된 재시도 {r['중복 방지된 재시도']}번")
+    print(f"주입한 503 {r['주입한 503']}번, 응답 없음 {r.get('응답 없음', 0)}번, 늦은 응답 {r['늦은 응답']}번, "
+          f"잘린 응답 {r.get('잘린 응답', 0)}번, 중복 방지된 재시도 {r['중복 방지된 재시도']}번")
     print(f"중복 방지 키를 붙인 항목: {r['키를 붙인 항목 비율']}")
     print(f"계약: {r.get('계약', '없음')}")
     for v in r.get("계약 위반 예시") or []:
@@ -407,7 +551,7 @@ def _sink(path, timeout=5):
         return json.loads(r.read())
 
 
-def run(webhook_url, wait=120, settle=3):
+def run(webhook_url, wait=120, settle=3, json_out=None):
     """기록 지우기 → 웹훅으로 워크플로 실행 → 판정. 통과면 0, 실패면 1, 시험 자체가 안 되면 2."""
     try:
         _sink("reset")
@@ -436,6 +580,9 @@ def run(webhook_url, wait=120, settle=3):
         print("  쓰기 요청이 하나도 오지 않았어요. 시험용 복사본(prepare 결과)을 실행한 게 맞는지 확인하세요.")
         return 2
     print_report(r)
+    if json_out:
+        Path(json_out).write_text(json.dumps(_sink("report.json"), ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n항목별 판정(JSON): {json_out}")
     return 0 if r["판정"] == "통과" else 1
 
 
@@ -446,8 +593,10 @@ def main(argv=None):
     p1.add_argument("workflow_id")
     p1.add_argument("--out")
     p2 = sub.add_parser("serve")
-    p2.add_argument("--fail-nth", type=int, default=33)
-    p2.add_argument("--late-nth", type=int, default=0)
+    p2.add_argument("--fail-nth", default="33", help="503을 넣을 쓰기 요청 순번 (예: 33 또는 5,20; 0이면 없음)")
+    p2.add_argument("--late-nth", default="0", help="기록은 하고 응답을 늦출 순번 (상대는 썼는데 우리는 타임아웃)")
+    p2.add_argument("--silent-nth", default="0", help="기록도 안 하고 응답도 안 할 순번 (상대가 그냥 조용함)")
+    p2.add_argument("--truncate-nth", default="0", help="기록은 하고 응답 본문을 중간에 자를 순번")
     p2.add_argument("--late-seconds", type=int, default=10)
     p2.add_argument("--contract", help="chaos learn으로 만든 계약 파일")
     p2.add_argument("--id-field", help="항목을 이 본문 필드로 구분 (예: to). 본문에 시각처럼 매번 바뀌는 값이 있을 때")
@@ -456,12 +605,14 @@ def main(argv=None):
     p4.add_argument("workflow_id")
     p4.add_argument("--limit", type=int, default=20, help="최근 성공한 실행 몇 개에서 배울지")
     p4.add_argument("--out")
-    sub.add_parser("report")
+    pr = sub.add_parser("report")
+    pr.add_argument("--json", action="store_true", help="항목별 판정과 순서를 JSON으로 출력")
     sub.add_parser("reset")
     p3 = sub.add_parser("run")
     p3.add_argument("webhook_url")
     p3.add_argument("--wait", type=int, default=120, help="워크플로가 끝나길 기다릴 최대 초")
     p3.add_argument("--settle", type=int, default=3, help="끝난 뒤 늦은 응답을 기다릴 초")
+    p3.add_argument("--json", dest="json_out", help="항목별 판정과 순서를 이 파일에 JSON으로 저장")
     a = ap.parse_args(argv)
 
     if a.cmd == "prepare":
@@ -504,22 +655,30 @@ def main(argv=None):
             print("  배울 게 없어요. 진짜 서비스로 성공한 실행이 있어야 해요.")
     elif a.cmd == "serve":
         contract = json.loads(Path(a.contract).read_text(encoding="utf-8")) if a.contract else None
-        srv, _ = serve(a.fail_nth, a.late_nth, a.late_seconds, contract=contract, id_field=a.id_field, expect=a.expect)
+        srv, _ = serve(a.fail_nth, a.late_nth, a.late_seconds, contract=contract, id_field=a.id_field, expect=a.expect,
+                       silent_nth=a.silent_nth, truncate_nth=a.truncate_nth)
         if contract:
             print(f"계약 사용: {a.contract} ({contract.get('learned_at')}에 배움)")
         print(f"시험용 가짜 목적지 실행 중: {SINK}  (끄려면 Ctrl + C)")
-        print(("실패 설정: 일부러 넣는 503 없음" if not a.fail_nth else f"실패 설정: {a.fail_nth}번째 쓰기 요청 503") +
-              (f", {a.late_nth}번째는 {a.late_seconds}초 늦게 응답" if a.late_nth else ""))
+        parts = [f"{', '.join(map(str, sorted(_nths(v))))}번째 {label}"
+                 for v, label in ((a.fail_nth, "503 (기록 안 함)"), (a.silent_nth, f"응답 없음 (기록 안 함, {a.late_seconds}초 뒤 끊음)"),
+                                  (a.late_nth, f"기록 후 {a.late_seconds}초 늦게 응답"), (a.truncate_nth, "기록 후 응답 본문 잘림"))
+                 if _nths(v)]
+        print("실패 설정: " + ("; ".join(parts) if parts else "일부러 넣는 실패 없음"))
         srv.serve_forever()
     elif a.cmd == "run":
-        sys.exit(run(a.webhook_url, a.wait, a.settle))
+        sys.exit(run(a.webhook_url, a.wait, a.settle, a.json_out))
     elif a.cmd in ("report", "reset"):
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/{a.cmd}", timeout=5) as r:
+            path = "report.json" if a.cmd == "report" and a.json else a.cmd
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/{path}", timeout=5) as r:
                 data = json.loads(r.read())
         except urllib.error.URLError:
             sys.exit("시험용 가짜 목적지가 꺼져 있어요. 먼저 python3 ar.py chaos serve 를 켜세요.")
-        print_report(data) if a.cmd == "report" else print(data["message"])
+        if a.cmd == "report" and a.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print_report(data) if a.cmd == "report" else print(data["message"])
 
 
 if __name__ == "__main__":

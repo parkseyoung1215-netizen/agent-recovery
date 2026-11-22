@@ -114,6 +114,17 @@ The last row passes only because the sink honors the key, the way a destination 
 
 **Keeping the sink honest (contract).** A sink that accepts anything can pass a workflow the real API would reject; this was pointed out on the forum by EKH1. `python3 ar.py chaos learn <workflow-id>` reads the workflow's recent successful executions and records, for each write, which fields and types the real API accepted and one real response. Contracts are kept per endpoint in one shared `contracts.json`, so learning from several workflows that call the same API adds up instead of duplicating (suggested by kartike). `chaos serve --contract contracts.json` then answers with that real response and rejects with 400 (and fails the verdict) any request with a missing field, a new field, or a changed type. This is only "the shapes the real API accepted before", not the API's rules: a harmless new field is flagged, and a rule the API changes is missed until you run `learn` again. On a real local n8n 2.46.6 (the fake shop standing in for the real API): `learn` read 15 requests from 3 successful runs; the unchanged workflow passed (exit 0); after changing `amount` to a string and adding a `coupon` field, all 5 requests were rejected with the reason and the run failed (exit 1).
 
+**Four fault types, and which side wrote first.** The sink can inject, by request number (one or a comma list):
+
+| Flag | What the sink does | Remote wrote? | Ordering recorded |
+|---|---|---|---|
+| `--fail-nth` | answers 503 before writing | no | `fault-before-commit` |
+| `--silent-nth` | doesn't write, never answers, closes after `--late-seconds` | no | `fault-before-commit` |
+| `--late-nth` | writes, then answers after `--late-seconds` (your timeout fires first) | yes | `commit-before-fault` |
+| `--truncate-nth` | writes, then sends half of the JSON body | yes | `commit-before-fault` |
+
+Every request gets a timeline (`received`, `committed`, `fault_injected`, `reply_sent` / `connection_closed`, in ms). `chaos run … --json verdicts.json` (or `chaos report --json`) writes per-item verdicts (`ok`, `ok_safe_retry`, `duplicate`, `missing`, `rejected_by_contract`), whether the remote wrote before the fault, and the raw events, in a stable schema (`agent-recovery/chaos-report/v1`), so two harnesses can be diffed mechanically instead of by screenshot. Both were asked for by ccch713 to compare against his own harness on a production booking flow.
+
 Nothing real is sent during the test: every write goes to the sink. Requests that carry the same `Idempotency-Key` twice count as safe retries. Two identical writes (same method, path and body) that were both recorded count as a duplicate, whether they had no key or a key that changed between attempts (for example `{{ $randomUUID }}`). That can be a false alarm if your workflow is meant to send the same thing twice. Three more cases fail the verdict, all found by feversoul (issue #2): different requests sharing one `Idempotency-Key` (for example the execution ID), which a real destination would drop or reject; items that were never attempted, when you pass `--expect 50`; and a body with a value that changes every attempt (like a timestamp), when you pass `--id-field to` so items are told apart by that field instead of the whole body.
 
 ### Tests

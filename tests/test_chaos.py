@@ -147,6 +147,71 @@ class FalsePassesFromIssue2(unittest.TestCase):
         self.assertEqual(sink.report()["판정"], "통과")
 
 
+class FaultOrderingAndJson(unittest.TestCase):
+    """ccch713 요청: (1) 실패를 넣은 시점과 원격 기록 시점의 순서를 남길 것, (2) 항목별 판정을 JSON으로.
+    네 가지 실패: 503(기록 전 거절), silent(기록 안 하고 응답 없음), late(기록 후 늦은 응답), truncated(기록 후 응답 잘림)."""
+
+    def start(self, **cfg):
+        srv, sink = chaos.serve(port=0, **cfg)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/sink/https/api.example.com/booking", sink
+
+    def send(self, url, item, key=None, timeout=1.5):
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Idempotency-Key"] = key
+        req = urllib.request.Request(url, method="POST", data=json.dumps({"slot": item}).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                json.loads(r.read())
+                return True
+        except Exception:
+            return False                          # 503, 타임아웃, 잘린 응답 모두 '실패'로 보임
+
+    def run_flow(self, keyed):
+        url, sink = self.start(fail_nth="1", silent_nth="2", late_nth="3", truncate_nth="4", late_seconds=3)
+        items = ["s1", "s2", "s3", "s4", "s5"]
+        ok = {i: self.send(url, i, key=f"k-{i}" if keyed else None) for i in items}      # 순서대로 보냄 → 순번 = 항목
+        self.assertEqual([i for i in items if not ok[i]], ["s1", "s2", "s3", "s4"])       # 앞의 넷은 클라이언트가 실패로 봄
+        for i in items:                                                                    # 실패로 본 것만 다시 보냄
+            if not ok[i]:
+                self.send(url, i, key=f"k-{i}" if keyed else None)
+        time.sleep(3.5)                                                                    # 늦은 응답·끊긴 연결이 기록되길 기다림
+        return sink.machine_report()
+
+    def by_slot(self, rep):
+        return {json.loads(c["body"])["slot"]: c for c in rep["cases"]}
+
+    def test_ordering_tells_which_failures_already_wrote(self):
+        rep = self.run_flow(keyed=False)
+        cases = self.by_slot(rep)
+        first = {e["n"]: e for e in rep["events"]}
+        self.assertEqual((first[1]["fault"], first[1]["order"], first[1]["committed"]), ("503", "fault-before-commit", False))
+        self.assertEqual((first[2]["fault"], first[2]["order"], first[2]["committed"]), ("silent", "fault-before-commit", False))
+        self.assertEqual((first[3]["fault"], first[3]["order"], first[3]["committed"]), ("late", "commit-before-fault", True))
+        self.assertEqual((first[4]["fault"], first[4]["order"], first[4]["committed"]), ("truncated", "commit-before-fault", True))
+        steps = [t[0] for t in first[3]["timeline"]]
+        self.assertLess(steps.index("committed"), steps.index("reply_sent"))              # 기록이 응답보다 먼저
+        self.assertIn("connection_closed", [t[0] for t in first[2]["timeline"]])
+        # 키 없이 다시 보내면: 기록 전에 실패한 둘은 괜찮고, 기록 후 실패한 둘은 중복
+        self.assertEqual({k: c["verdict"] for k, c in cases.items()},
+                         {"s1": "ok", "s2": "ok", "s3": "duplicate", "s4": "duplicate", "s5": "ok"})
+        self.assertTrue(cases["s3"]["remote_wrote_before_fault"])
+        self.assertFalse(cases["s1"]["remote_wrote_before_fault"])
+        self.assertEqual((rep["verdict"], rep["problems"]), ("fail", ["duplicate"]))
+        self.assertEqual(rep["schema"], "agent-recovery/chaos-report/v1")
+
+    def test_same_flow_with_keys_passes(self):
+        rep = self.run_flow(keyed=True)
+        cases = self.by_slot(rep)
+        self.assertEqual({k: c["verdict"] for k, c in cases.items()},
+                         {"s1": "ok", "s2": "ok", "s3": "ok_safe_retry", "s4": "ok_safe_retry", "s5": "ok"})
+        self.assertEqual(rep["verdict"], "pass")
+        json.dumps(rep)                                                                    # 그대로 JSON으로 내보낼 수 있어야 함
+
+
 class Prepare(unittest.TestCase):
     def test_rewrites_only_literal_write_urls(self):
         wf = {"name": "orders", "id": "x", "active": True, "nodes": [
@@ -200,7 +265,11 @@ class RunCommand(unittest.TestCase):
 
     def test_exit_codes(self):
         base = self.fake_n8n(keyed=False)
-        self.assertEqual(chaos.run(base + "/webhook/chaos-B", settle=0), 1)
+        import tempfile
+        out = Path(tempfile.mkdtemp()) / "verdicts.json"
+        self.assertEqual(chaos.run(base + "/webhook/chaos-B", settle=0, json_out=str(out)), 1)
+        rep = json.loads(out.read_text())
+        self.assertEqual((rep["verdict"], rep["counts"]["duplicates"]), ("fail", 49))
         base = self.fake_n8n(keyed=True)
         self.assertEqual(chaos.run(base + "/webhook/chaos-C", settle=0), 0)
         self.assertEqual(chaos.run(base + "/webhook-missing", settle=0), 2)
