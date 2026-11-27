@@ -254,12 +254,15 @@ LOOKUP_MODE = os.environ.get("LOOKUP_MODE", "eventual")   # strong: 기록이 �
 SETTLE_SECONDS = int(os.environ.get("SETTLE_SECONDS", "30"))
 
 
-def decide(failure, found, age_seconds, lookup_mode=None, settle=None, keyed_first_attempt=False):
+def decide(failure, found, age_seconds, lookup_mode=None, settle=None, keyed_first_attempt=False,
+           search_lookup=False):
     """항목 하나를 어떻게 할지 정한다.
 
     failure: "rejected" (상대가 에러 응답을 줌, 예: 503) / "timeout" (응답을 못 받음) / "unknown"
     found:   조회 결과 True(있음) / False(없음) / None(조회 불가·이상한 응답)
     keyed_first_attempt: 처음 요청에도 같은 Idempotency-Key를 붙였는가
+    search_lookup: 목록·검색으로 찾는 조회인가. 검색은 쓰기보다 늦게 색인되는 경우가 많아서,
+                   '빈 결과'는 대기 시간이 지나기 전엔 503 뒤라도 '없음'으로 믿지 않는다 (Packet_Exchange 지적)
     """
     lookup_mode = lookup_mode or LOOKUP_MODE
     settle = SETTLE_SECONDS if settle is None else settle
@@ -271,7 +274,7 @@ def decide(failure, found, age_seconds, lookup_mode=None, settle=None, keyed_fir
         return "확인 불가"
     # 여기부터 조회 결과가 '없음'
     if lookup_mode == "strong":
-        if failure == "rejected" or age_seconds >= settle:
+        if (failure == "rejected" and not search_lookup) or age_seconds >= settle:
             return "다시 보내야 함"
         return "확인 대기"              # 타임아웃 직후엔 요청이 아직 처리 중일 수 있음
     # eventual: '없음'은 '아직 안 보임'일 수 있음
@@ -417,7 +420,8 @@ def make_plan(execution, workflow, min_age=0, ex_id=None):
         ident = body.get(field)
         found = lookup(svc, ident)
         status = decide(failure, found, age, lookup_mode=mode, settle=settle,
-                        keyed_first_attempt=bool(svc.get("idempotent_first_attempt")))
+                        keyed_first_attempt=bool(svc.get("idempotent_first_attempt")),
+                        search_lookup=svc.get("found_if") == "any")
         # 이전 복구 시도의 기록이 남아 있으면(예: 'sending'에서 멈춤) 다시 보내지 않고 사람에게
         rec = claim_record(job_key(ex_id or execution.get('id'), url, ident))
         prior = rec.get("state") if rec else None

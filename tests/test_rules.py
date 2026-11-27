@@ -297,6 +297,16 @@ class ManufacturedLookup(unittest.TestCase):
         self.assertIsNone(self.ask({"data": {}}, exists="data", found_if="any"))
         self.assertIsNone(self.ask({"error": "x"}, exists="data", found_if="any"))
 
+    def test_empty_search_right_after_a_failure_is_not_trusted_yet(self):
+        """Packet_Exchange: 검색은 쓰기보다 늦게 색인될 수 있다. 빈 결과는 대기 시간이 지난 뒤에만 '없음'."""
+        for failure in ("rejected", "timeout", "unknown"):
+            self.assertEqual(recover.decide(failure, False, 5, "strong", 60, search_lookup=True), "확인 대기", failure)
+            self.assertEqual(recover.decide(failure, False, 61, "strong", 60, search_lookup=True), "다시 보내야 함", failure)
+        # 정확한 ID로 찾는 strong 조회는 503 뒤 바로 '없음'을 믿어도 됨 (기존 규칙 그대로)
+        self.assertEqual(recover.decide("rejected", False, 5, "strong", 60), "다시 보내야 함")
+        # 기본값(eventual)이면 검색이든 아니든 자동으로 다시 보내지 않음
+        self.assertEqual(recover.decide("timeout", False, 600, "eventual", 60, search_lookup=True), "확인 불가")
+
     def test_fuzzy_search_only_counts_exact_matches(self):
         res = {"data": [{"ref": "order-70"}, {"ref": "order-71"}]}
         self.assertIs(self.ask(res, exists="data", found_if="any", match="ref"), False)

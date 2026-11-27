@@ -165,7 +165,7 @@ Add `"idempotent_first_attempt": true` only if your workflow already sends the s
 }
 ```
 
-`found_if: "any"` means "found if the list at `exists` is not empty"; an empty list means not found, and anything that isn't a list is treated as unknown. `match` keeps only results whose field equals the ID exactly, for search endpoints that return near matches.
+`found_if: "any"` means "found if the list at `exists` is not empty"; an empty list means not found, and anything that isn't a list is treated as unknown. Search and list endpoints are often indexed a little behind the write (seconds, sometimes minutes), so an empty result right after a failure can mean "not indexed yet" (pointed out by Packet_Exchange). With the default `lookup_mode: "eventual"` such items are never re-sent automatically. If you set `"lookup_mode": "strong"`, an empty search result counts as "not found" only after `settle_seconds` have passed, even after a 503; set it from the indexing delay you actually measure. `match` keeps only results whose field equals the ID exactly, for search endpoints that return near matches.
 
 `recover` exits with **3** when any item's outcome is still unconfirmed (waiting for the lookup to settle, handed to a person, no reply to a re-send) and **0** only when every item is confirmed. So a scheduled job can alert on the count of unconfirmed items rather than on n8n's green badge.
 
