@@ -255,7 +255,7 @@ SETTLE_SECONDS = int(os.environ.get("SETTLE_SECONDS", "30"))
 
 
 def decide(failure, found, age_seconds, lookup_mode=None, settle=None, keyed_first_attempt=False,
-           search_lookup=False):
+           search_lookup=False, commit_deadline=None):
     """항목 하나를 어떻게 할지 정한다.
 
     failure: "rejected" (상대가 에러 응답을 줌, 예: 503) / "timeout" (응답을 못 받음) / "unknown"
@@ -263,6 +263,13 @@ def decide(failure, found, age_seconds, lookup_mode=None, settle=None, keyed_fir
     keyed_first_attempt: 처음 요청에도 같은 Idempotency-Key를 붙였는가
     search_lookup: 목록·검색으로 찾는 조회인가. 검색은 쓰기보다 늦게 색인되는 경우가 많아서,
                    '빈 결과'는 대기 시간이 지나기 전엔 503 뒤라도 '없음'으로 믿지 않는다 (Packet_Exchange 지적)
+    commit_deadline: 상대 서비스가 '요청을 받은 지 이 초가 지나면 그 요청은 절대 처리되지 않는다'고
+                     보장하는 시간 (예: 서버 쪽 실행 시간 제한). 없으면 None.
+
+    조회가 바로 반영되는(strong) 서비스라도 '없음'은 '지금 안 보임'일 뿐, 원래 요청이 아직 처리 중이면
+    나중에 기록될 수 있다 (epistemedeus 이슈 #1에서 재현). 그래서 대기 시간이 지났다는 것만으로는 다시
+    보내지 않는다. 다시 보내도 되는 근거는 셋뿐: 처음부터 같은 중복 방지 키, 명확한 거절 응답,
+    또는 상대 서비스가 보장하는 처리 한계 시간이 지났음.
     """
     lookup_mode = lookup_mode or LOOKUP_MODE
     settle = SETTLE_SECONDS if settle is None else settle
@@ -274,9 +281,13 @@ def decide(failure, found, age_seconds, lookup_mode=None, settle=None, keyed_fir
         return "확인 불가"
     # 여기부터 조회 결과가 '없음'
     if lookup_mode == "strong":
-        if (failure == "rejected" and not search_lookup) or age_seconds >= settle:
-            return "다시 보내야 함"
-        return "확인 대기"              # 타임아웃 직후엔 요청이 아직 처리 중일 수 있음
+        if failure == "rejected" and not search_lookup:
+            return "다시 보내야 함"          # 명확한 거절 + 바로 반영되는 정확한 조회
+        if age_seconds < settle:
+            return "확인 대기"              # 타임아웃 직후엔 요청이 아직 처리 중일 수 있음
+        if commit_deadline is not None and age_seconds >= max(settle, commit_deadline):
+            return "다시 보내야 함"          # 원래 요청이 더는 처리될 수 없는 시점이 지남
+        return "확인 불가"                  # 원래 요청이 아직 처리될 수 있음 → 사람에게
     # eventual: '없음'은 '아직 안 보임'일 수 있음
     if age_seconds < settle:
         return "확인 대기"
@@ -421,7 +432,8 @@ def make_plan(execution, workflow, min_age=0, ex_id=None):
         found = lookup(svc, ident)
         status = decide(failure, found, age, lookup_mode=mode, settle=settle,
                         keyed_first_attempt=bool(svc.get("idempotent_first_attempt")),
-                        search_lookup=svc.get("found_if") == "any")
+                        search_lookup=svc.get("found_if") == "any",
+                        commit_deadline=svc.get("commit_deadline_seconds"))
         # 이전 복구 시도의 기록이 남아 있으면(예: 'sending'에서 멈춤) 다시 보내지 않고 사람에게
         rec = claim_record(job_key(ex_id or execution.get('id'), url, ident))
         prior = rec.get("state") if rec else None
@@ -434,6 +446,10 @@ def make_plan(execution, workflow, min_age=0, ex_id=None):
             note = f"이전 복구 기록이 '{prior}' 상태로 남아 있음"
         elif status == "확인 불가" and found is None:
             note = "조회가 true/false로 답하지 않음 (오류·이상한 응답)"
+        elif status == "확인 불가" and mode == "strong":
+            note = ("조회상 없음, 하지만 원래 요청이 아직 처리될 수 있음 (서비스의 처리 한계 시간이 "
+                    + ("정해지지 않음)" if svc.get("commit_deadline_seconds") is None
+                       else f"{svc['commit_deadline_seconds']}초라 아직 안 지남)"))
         elif status == "확인 불가":
             note = f"조회상 없음, 하지만 늦게 반영되는 서비스라 {settle}초가 지나도 '안 써졌다'는 증거가 안 됨"
         else:

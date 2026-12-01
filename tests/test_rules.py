@@ -34,8 +34,17 @@ class DecideRules(unittest.TestCase):
 
     def test_strong_lookup_waits_after_timeout(self):
         # 타임아웃 직후엔 요청이 아직 처리 중일 수 있음
-        self.assertEqual(decide("timeout", False, 1, "strong", 30), "확인 대기")
-        self.assertEqual(decide("timeout", False, 31, "strong", 30), "다시 보내야 함")
+        self.assertEqual(decide("timeout", False, 1, "strong", 30, commit_deadline=30), "확인 대기")
+        self.assertEqual(decide("timeout", False, 31, "strong", 30, commit_deadline=30), "다시 보내야 함")
+
+    def test_strong_lookup_is_not_proof_the_original_cannot_still_commit(self):
+        """epistemedeus 이슈 #1: 조회가 바로 반영돼도, 원래 요청이 아직 처리 중이면 '없음'이 나온 뒤 기록될 수 있다.
+        대기 시간만 지났다고 다시 보내지 않고, 상대가 보장하는 처리 한계 시간이 있어야 한다."""
+        self.assertEqual(decide("timeout", False, 31, "strong", 30), "확인 불가")             # 한계 시간 모름 → 사람에게
+        self.assertEqual(decide("unknown", False, 999, "strong", 30), "확인 불가")
+        self.assertEqual(decide("timeout", False, 100, "strong", 30, commit_deadline=360), "확인 불가")  # 아직 안 지남
+        self.assertEqual(decide("timeout", False, 400, "strong", 30, commit_deadline=360), "다시 보내야 함")
+        self.assertEqual(decide("timeout", None, 0, "strong", 30, keyed_first_attempt=True), "다시 보내야 함")
 
     def test_eventual_not_found_never_replayed_automatically(self):
         self.assertEqual(decide("rejected", False, 1, "eventual", 30), "확인 대기")
@@ -146,7 +155,7 @@ class RestartAfterSending(unittest.TestCase):
         self.addCleanup(recover.find_service.__globals__.__setitem__, "find_service", recover.find_service)
         recover.find_service.__globals__["find_service"] = lambda url: {
             "id_field": "to", "lookup": "http://x/check?to={id}", "exists": "exists",
-            "lookup_mode": "strong", "settle_seconds": 0}
+            "lookup_mode": "strong", "settle_seconds": 0, "commit_deadline_seconds": 0}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -301,7 +310,8 @@ class ManufacturedLookup(unittest.TestCase):
         """Packet_Exchange: 검색은 쓰기보다 늦게 색인될 수 있다. 빈 결과는 대기 시간이 지난 뒤에만 '없음'."""
         for failure in ("rejected", "timeout", "unknown"):
             self.assertEqual(recover.decide(failure, False, 5, "strong", 60, search_lookup=True), "확인 대기", failure)
-            self.assertEqual(recover.decide(failure, False, 61, "strong", 60, search_lookup=True), "다시 보내야 함", failure)
+            self.assertEqual(recover.decide(failure, False, 61, "strong", 60, search_lookup=True, commit_deadline=60),
+                             "다시 보내야 함", failure)
         # 정확한 ID로 찾는 strong 조회는 503 뒤 바로 '없음'을 믿어도 됨 (기존 규칙 그대로)
         self.assertEqual(recover.decide("rejected", False, 5, "strong", 60), "다시 보내야 함")
         # 기본값(eventual)이면 검색이든 아니든 자동으로 다시 보내지 않음
@@ -426,7 +436,8 @@ class FakeShopIntegration(unittest.TestCase):
         time.sleep(settle)
         todo = []
         for to, failure in failed:
-            if decide(failure, recover.lookup(svc, to), settle, mode, settle) == "다시 보내야 함":
+            # strong으로 잘못 설정한 사람은 처리 한계 시간도 '대기 시간과 같다'고 잘못 믿었다고 가정
+            if decide(failure, recover.lookup(svc, to), settle, mode, settle, commit_deadline=settle) == "다시 보내야 함":
                 todo.append({"id": to, "body": {"order_id": to, "to": to}, "key": f"email-{to}"})
         plan = {"url": "http://127.0.0.1:8000/email", "method": "POST"}
         report = recover.send_items(todo, plan, ex_id="test")
